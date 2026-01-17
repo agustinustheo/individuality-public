@@ -18,6 +18,34 @@ The People Lite pallet provides a streamlined path to personhood recognition for
 
 ## Architecture
 
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph Actors
+        Root[Root/Governance]
+        Verifier[Verifier/Attester]
+        Candidate[Candidate]
+    end
+
+    subgraph PeopleLitePallet[People Lite Pallet]
+        AA[Attestation Allowance Storage]
+        LP[LitePeople Registry Storage]
+        PLA[PeopleLiteAuth Extension]
+    end
+
+    subgraph External
+        RP[Resources Pallet]
+    end
+
+    Root -->|grant quota| AA
+    Verifier -->|attest| LP
+    AA --> LP
+    PLA --> LP
+    Candidate -->|use origin| PLA
+    LP -->|ConsumerRegistrar| RP
+```
+
 ### Storage
 
 | Storage Item | Type | Description |
@@ -113,30 +141,71 @@ This extension:
 
 ## Registration Workflow
 
+### Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Root
+    participant Verifier
+    participant Candidate
+    participant PeopleLite as People Lite Pallet
+
+    Root->>PeopleLite: increase_attestation_allowance(verifier, 100)
+    PeopleLite-->>PeopleLite: Store allowance in storage
+
+    Candidate->>Verifier: Request attestation
+    Verifier->>Candidate: Send message to sign
+
+    Note over Candidate: Sign with account key<br/>Sign with Ring-VRF key
+
+    Candidate->>Verifier: Return signatures
+
+    Verifier->>PeopleLite: attest(candidate, sig, key, proof, consumer_reg)
+
+    Note over PeopleLite: 1. Check allowance<br/>2. Verify signatures<br/>3. Store LitePerson<br/>4. Register consumer<br/>5. Decrement quota
+
+    PeopleLite-->>Verifier: Success
+    PeopleLite-->>Candidate: Now a LitePerson!
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    LITE PERSON REGISTRATION                      │
-└─────────────────────────────────────────────────────────────────┘
 
-1. Root grants attestation quota to verifier
-   └─> increase_attestation_allowance(verifier, count)
+### Registration Flow Chart
 
-2. Candidate generates signatures:
-   ├─> Signs message with account key → candidate_signature
-   └─> Signs message with Ring-VRF key → proof_of_ownership
+```mermaid
+flowchart TD
+    A[Start: Lite Person Registration] --> B[Root grants attestation quota to verifier]
+    B --> C[Candidate generates signatures]
+    C --> D[Sign message with account key]
+    C --> E[Sign message with Ring-VRF key]
+    D --> F[Verifier submits attestation]
+    E --> F
+    F --> G{Pallet Verification}
+    G --> H[Verify candidate_signature]
+    G --> I[Verify proof_of_ownership]
+    H --> J{Valid?}
+    I --> J
+    J -->|No| K[Reject: Invalid signature]
+    J -->|Yes| L[Store LitePersonInfo in LitePeople]
+    L --> M{Consumer registration provided?}
+    M -->|Yes| N[Register consumer in Resources pallet]
+    M -->|No| O[Skip consumer registration]
+    N --> P[Success: Candidate is now a LitePerson]
+    O --> P
+    P --> Q[Can use LitePerson origin with PeopleLiteAuth extension]
+```
 
-3. Verifier submits attestation
-   └─> attest(candidate, candidate_signature, ring_vrf_key,
-              proof_of_ownership, consumer_registration)
+### Transaction Extension Flow
 
-4. Pallet verifies signatures and registers:
-   ├─> Verifies candidate_signature
-   ├─> Verifies proof_of_ownership
-   ├─> Stores LitePersonInfo in LitePeople
-   └─> Optionally registers consumer in resources pallet
-
-5. Candidate can now use LitePerson origin
-   └─> Transactions with PeopleLiteAuth extension
+```mermaid
+flowchart TD
+    A[Transaction with PeopleLiteAuth] --> B[Extract AccountId from transaction]
+    B --> C{Is account in LitePeople storage?}
+    C -->|No| D[REJECT: InvalidTransaction]
+    C -->|Yes| E[Validate nonce]
+    E --> F{Nonce matches expected value?}
+    F -->|No| G[REJECT: Stale/Future nonce]
+    F -->|Yes| H[Transform origin to LitePerson]
+    H --> I[Increment nonce]
+    I --> J[Execute transaction]
 ```
 
 ## Configuration

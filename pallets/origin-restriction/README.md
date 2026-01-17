@@ -18,48 +18,107 @@ The pallet extracts an "entity" from restricted origins, where the entity repres
 
 ## How It Works
 
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph Transaction[Incoming Transaction]
+        TX[Transaction with Origin]
+    end
+
+    subgraph OriginRestriction[Origin Restriction Pallet]
+        RE[RestrictedEntity Trait]
+        US[Usages Storage]
+        TE[Transaction Extension]
+    end
+
+    subgraph Validation
+        VA{Validate Allowance}
+    end
+
+    TX --> TE
+    TE --> RE
+    RE -->|Extract Entity| US
+    US --> VA
+    VA -->|Pass| Execute[Execute Transaction]
+    VA -->|Fail| Reject[Reject Transaction]
+```
+
 ### Usage Flow
 
+```mermaid
+flowchart TD
+    A[Transaction arrives with restricted origin] --> B[Extract entity from origin]
+    B --> C[Calculate current usage with recovery]
+    C --> D[current = stored - blocks_elapsed × recovery_rate]
+    D --> E[Calculate new usage]
+    E --> F[new_usage = current + transaction_fee]
+    F --> G{Validate against allowance}
+
+    G --> H{new_usage ≤ max_allowance?}
+    H -->|Yes| L[VALID: Proceed]
+    H -->|No| I{current_usage = 0?}
+    I -->|Yes| J{Call in OneTimeExcess?}
+    I -->|No| K[INVALID: Payment error]
+    J -->|Yes| L
+    J -->|No| K
+
+    L --> M[Execute transaction]
+    M --> N{Pays::No?}
+    N -->|Yes| O[Restore consumed usage]
+    N -->|No| P[Keep usage consumed]
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│                       USAGE RESTRICTION FLOW                        │
-└────────────────────────────────────────────────────────────────────┘
 
-1. Transaction arrives with restricted origin
-   └─> Entity extracted from origin
+```mermaid
+sequenceDiagram
+    participant TX as Transaction
+    participant Ext as RestrictOrigin Extension
+    participant Storage as Usages Storage
+    participant Runtime
 
-2. Check current usage (with recovery applied)
-   └─> usage = stored_usage - (blocks_elapsed × recovery_rate)
+    TX->>Ext: Validate transaction
+    Ext->>Ext: Extract entity from origin
 
-3. Calculate new usage
-   └─> new_usage = usage + transaction_fee
+    alt Non-restricted origin
+        Ext->>Runtime: Pass through
+    else Restricted origin (disabled)
+        Ext->>TX: Reject as invalid
+    else Restricted origin (enabled)
+        Ext->>Storage: Get current usage
+        Storage-->>Ext: Usage { used, at_block }
+        Ext->>Ext: Apply recovery calculation
+        Ext->>Ext: Add transaction fee to usage
 
-4. Validate against allowance
-   ├─> If new_usage ≤ max_allowance → VALID
-   ├─> If usage = 0 AND call in OneTimeExcess → VALID
-   └─> Otherwise → INVALID (Payment error)
-
-5. After dispatch
-   └─> If Pays::No → Restore consumed usage
+        alt Usage within allowance
+            Ext->>Storage: Store updated usage
+            Ext->>Runtime: Execute transaction
+            Runtime-->>Ext: Result (with Pays info)
+            alt Pays::No
+                Ext->>Storage: Refund usage
+            end
+        else Usage exceeds allowance
+            Ext->>TX: Reject: Payment error
+        end
+    end
 ```
 
 ### Recovery Mechanism
 
+```mermaid
+xychart-beta
+    title "Usage Recovery Over Time"
+    x-axis "Blocks" [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    y-axis "Usage" 0 --> 1000
+    line "Usage Level" [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100, 0]
+    line "Max Allowance" [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]
 ```
-Usage
-  │
-  │ ████                          max_allowance
-  │ ████████                      ─────────────
-  │ ████████████
-  │ ████████████████
-  │ ████████████████████
-  │ ████████████████████████
-  │ ██████████████████████████████
-  └──────────────────────────────────► Blocks
-    ^                            ^
-    Transaction                  Usage fully
-    submitted                    recovered
-```
+
+**Recovery Timeline:**
+- Transaction submitted at block 0 → Usage at max (1000)
+- Recovery rate: 100 units/block
+- After 10 blocks → 900 remaining
+- After 50 blocks → 500 remaining
+- After 100 blocks → Fully recovered (0)
 
 ## Architecture
 

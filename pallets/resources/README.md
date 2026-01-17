@@ -21,6 +21,42 @@ pub const RESOURCES_CONTEXT: Context = *b"pop:polkadot.network/resources  ";
 
 ## Architecture
 
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph Actors
+        Root[Root/Governance]
+        LitePerson[Lite Person]
+        FullPerson[Full Person]
+    end
+
+    subgraph ResourcesPallet[Resources Pallet]
+        CO[Consumers Storage]
+        UO[UsernameOwnerOf Storage]
+        RU[ReservedUsernames Storage]
+        AA[AccountOfAlias Storage]
+    end
+
+    subgraph External
+        PL[People Lite Pallet]
+        PM[People Multi Pallet]
+        SS[Statement Store]
+    end
+
+    LitePerson -->|register_lite_person| CO
+    FullPerson -->|register_person| CO
+    Root -->|via ConsumerRegistrar| CO
+
+    CO --> UO
+    CO --> RU
+    CO --> AA
+
+    PL -->|ConsumerRegistrar| CO
+    PM -->|provides alias| FullPerson
+    CO -->|validate_statement| SS
+```
+
 ### Storage
 
 | Storage Item | Type | Description |
@@ -259,54 +295,131 @@ impl<T: Config> Pallet<T> {
 
 ### Lite Person Registration
 
+```mermaid
+sequenceDiagram
+    participant User
+    participant PeopleLite as People Lite Pallet
+    participant Resources as Resources Pallet
+
+    User->>PeopleLite: Prove lite personhood
+    PeopleLite-->>User: LitePerson origin
+
+    User->>Resources: register_lite_person(identifier_key, "alice.42", Some("alice"))
+
+    Note over Resources: Validate username format (letters.digits)
+
+    alt Username valid and available
+        Resources->>Resources: Store ConsumerInfo with Credibility::Lite
+        Resources->>Resources: Map username to account
+        Resources->>Resources: Reserve "alice" for upgrade (optional)
+        Resources-->>User: Success (Pays::No)
+    else Invalid or taken
+        Resources-->>User: Error: InvalidUsername / UsernameTaken
+    end
 ```
-1. User proves lite personhood (via people-lite)
-   └─> Gets LitePerson origin
 
-2. User registers as lite consumer
-   └─> register_lite_person(identifier_key, "alice.42", Some("alice"))
-
-3. Pallet validates and stores:
-   ├─> Validates username format (letters.digits)
-   ├─> Stores ConsumerInfo with Credibility::Lite
-   ├─> Maps username to account
-   └─> Optionally reserves "alice" for upgrade
+```mermaid
+flowchart TD
+    A[Start: Lite Person Registration] --> B[User proves lite personhood via people-lite]
+    B --> C[Gets LitePerson origin]
+    C --> D[Call register_lite_person]
+    D --> E{Username format valid?}
+    E -->|No| F[Error: InvalidUsername]
+    E -->|Yes| G{Username available?}
+    G -->|No| H[Error: UsernameTaken]
+    G -->|Yes| I[Store ConsumerInfo with Credibility::Lite]
+    I --> J[Map username to account]
+    J --> K{Reserved username provided?}
+    K -->|Yes| L[Reserve username for future upgrade]
+    K -->|No| M[Skip reservation]
+    L --> N[Success: Lite Person Registered]
+    M --> N
 ```
 
 ### Full Person Upgrade
 
+```mermaid
+sequenceDiagram
+    participant User
+    participant PeopleMulti as People Multi Pallet
+    participant Resources as Resources Pallet
+
+    User->>PeopleMulti: Prove full personhood
+    PeopleMulti-->>User: PersonalAlias origin with alias
+
+    Note over User: Sign alias with lite account key
+
+    User->>Resources: register_person(lite_account, signature, username_choice)
+
+    Note over Resources: Verify signature over alias
+    Note over Resources: Validate lite account is registered
+
+    alt Valid and not already linked
+        Resources->>Resources: Update credibility to Person { alias, last_update }
+        Resources->>Resources: Set full_username if provided
+        Resources->>Resources: Map alias to account
+        Resources-->>User: Success (Pays::No)
+    else Invalid
+        Resources-->>User: Error
+    end
 ```
-1. User proves full personhood (via people-multi)
-   └─> Gets PersonalAlias origin with alias
 
-2. User signs alias with lite account key
-   └─> lite_identity_proof = sign(alias, lite_account_key)
-
-3. User registers as full person
-   └─> register_person(lite_account, signature, username_choice)
-
-4. Pallet validates and upgrades:
-   ├─> Verifies signature over alias
-   ├─> Validates lite account is registered
-   ├─> Updates ConsumerInfo credibility to Person
-   ├─> Adds full_username if provided
-   └─> Maps alias to account
+```mermaid
+flowchart TD
+    A[Start: Full Person Upgrade] --> B[User proves full personhood via people-multi]
+    B --> C[Gets PersonalAlias origin with alias]
+    C --> D[Sign alias with lite account key]
+    D --> E[Call register_person]
+    E --> F{Signature valid?}
+    F -->|No| G[Error: InvalidProofOfOwnership]
+    F -->|Yes| H{Lite account registered?}
+    H -->|No| I[Error: NoLinkedIdentity]
+    H -->|Yes| J{Already linked to full person?}
+    J -->|Yes| K[Error: AlreadyLinked]
+    J -->|No| L[Update credibility to Person]
+    L --> M{Username choice?}
+    M -->|Standalone| N[Add new full_username]
+    M -->|Reservation| O[Use reserved username]
+    N --> P[Map alias to account]
+    O --> P
+    P --> Q[Success: Upgraded to Full Person]
 ```
 
 ### Credibility Expiration
 
+```mermaid
+xychart-beta
+    title "Full Person Authorization Timeline"
+    x-axis "Time (seconds)" [0, 1000, 2000, 3000, 4000, 5000, 6000, 7000]
+    y-axis "Status" 0 --> 2
+    line "Authorization Valid" [2, 2, 2, 2, 2, 1, 0, 0]
 ```
-Full Person Authorization Timeline:
-─────────────────────────────────────────────────────────────►
-│                                    │                      │
-└── last_update                      └── MinPersonAuth      └── PersonAuthDuration
-                                         UpdateInterval         (authorization expires)
-                                         (can touch)
 
-After PersonAuthDuration:
-- Person's authorization is considered expired
-- Resource allowances fall back to lite person levels
-- Call touch_person_authorization to renew
+```mermaid
+flowchart LR
+    subgraph Timeline["Authorization Timeline"]
+        A[last_update] -->|"MinPersonAuthUpdateInterval"| B[Can Touch]
+        B -->|"Time passes..."| C[PersonAuthDuration]
+        C --> D[Authorization Expires]
+    end
+
+    D --> E[Resource allowances fall back to lite person levels]
+    E --> F[Call touch_person_authorization to renew]
+    F -->|"Updates timestamp"| A
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> LitePerson: register_lite_person()
+
+    LitePerson --> FullPerson: register_person()
+    FullPerson --> FullPerson: touch_person_authorization()
+    FullPerson --> ExpiredPerson: PersonAuthDuration elapsed
+
+    ExpiredPerson --> FullPerson: touch_person_authorization()
+
+    note right of FullPerson : Full resource allowances
+    note right of ExpiredPerson : Lite person resource levels
 ```
 
 ## ConsumerRegistrar Implementation

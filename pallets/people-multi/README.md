@@ -27,6 +27,81 @@ when used.
 
 ## Architecture
 
+### System Overview
+
+```mermaid
+flowchart TB
+    subgraph Actors
+        DIM[DIM - Device ID Module]
+        Root[Root/Governance]
+        Wallet[External Wallet]
+    end
+
+    subgraph PeopleMultiPallet[People Multi Pallet]
+        OQ[Onboarding Queue]
+        RS[Rings Storage]
+        KMQ[Key Migration Queue]
+        RR[Ring Roots]
+        AAM[Alias ↔ Account Mappings]
+        TE[Transaction Extension - AsPerson]
+        SM[State Machine]
+    end
+
+    DIM -->|PeopleTrait| SM
+    Root -->|force_recognize| OQ
+    Wallet -->|Ring-VRF Proofs| TE
+
+    OQ --> RS
+    KMQ --> RR
+    RS --> RR
+    TE --> RS
+    TE --> AAM
+
+    SM --> OQ
+    SM --> RS
+    SM --> KMQ
+```
+
+### Ring Lifecycle
+
+```mermaid
+flowchart TD
+    subgraph OnboardingQueue[Onboarding Queue]
+        K1[Key 1]
+        K2[Key 2]
+        K3[Key 3]
+        K4[...]
+    end
+
+    OQ{Batch size >= OnboardingSize?}
+
+    subgraph RingN[Ring N]
+        subgraph RingKeys[RingKeys Storage]
+            KA[Key A]
+            KB[Key B]
+            KC[Key C]
+            KD[Key D]
+            KE[...]
+        end
+
+        subgraph RingRoot[Root Storage]
+            RR[RingRoot: commitment + revision + intermediate]
+        end
+
+        Status[RingKeysStatus: total, included]
+    end
+
+    OnboardingQueue --> OQ
+    OQ -->|Yes| RingKeys
+    RingKeys -->|Build Ring Root| RingRoot
+    RingRoot --> Status
+
+    Full{Ring N full?}
+    Status --> Full
+    Full -->|Yes| NewRing[Create Ring N+1<br/>CurrentRingIndex = N+1]
+    Full -->|No| Continue[Continue adding to Ring N]
+```
+
 ### Storage
 
 | Storage Item | Type | Description |
@@ -105,19 +180,38 @@ pub enum Origin {
 
 The pallet uses a state machine to coordinate ring operations:
 
-```
-┌─────────────┐     start_mutation     ┌───────────────┐
-│ AppendOnly  │ ─────────────────────► │ Mutating(n)   │
-│             │ ◄───────────────────── │               │
-└─────────────┘   end_mutation (n=1)   └───────────────┘
-       ▲                                      │
-       │                                      │ end_mutation (n=1)
-       │         end_key_migration            ▼
-       └────────────────────────────── ┌───────────────┐
-                                       │ KeyMigration  │
-                                       └───────────────┘
+```mermaid
+stateDiagram-v2
+    [*] --> AppendOnly
+
+    AppendOnly --> Mutating: start_mutation_session()
+    Mutating --> Mutating: start_mutation_session()\n[increment n]
+    Mutating --> KeyMigration: end_mutation_session()\n[when n = 1]
+    Mutating --> Mutating: end_mutation_session()\n[when n > 1, decrement n]
+    KeyMigration --> AppendOnly: end_key_migration()
+
+    state AppendOnly {
+        [*] --> NormalOp
+        NormalOp: Accept new keys
+        NormalOp: Build ring roots incrementally
+    }
+
+    state Mutating {
+        [*] --> SuspensionActive
+        SuspensionActive: n = nesting counter
+        SuspensionActive: Multiple DIMs can suspend
+        SuspensionActive: Ring merges blocked
+    }
+
+    state KeyMigration {
+        [*] --> MigratingKeys
+        MigratingKeys: Enact pending migrations
+        MigratingKeys: Replace old keys with new
+        MigratingKeys: Rebuild affected ring roots
+    }
 ```
 
+**State Descriptions:**
 - **AppendOnly**: Normal operation. New keys can be added, ring roots built incrementally.
 - **Mutating(n)**: Suspension session active. n tracks nested mutation sessions from multiple DIMs.
 - **KeyMigration**: After mutations, pending key migrations are enacted before returning to AppendOnly.
@@ -226,71 +320,134 @@ pub trait Config: frame_system::Config {
 
 ### Full Person Registration
 
+```mermaid
+sequenceDiagram
+    participant DIM
+    participant Root
+    participant Pallet as People Multi Pallet
+    participant Person
+
+    DIM->>Pallet: reserve_new_id()
+    Pallet-->>DIM: PersonalId
+
+    Root->>Pallet: force_recognize_personhood([(id, key), ...])
+    Note over Pallet: Store in OnboardingQueue
+
+    loop Block Hook - Onboarding
+        Pallet->>Pallet: Check batch size >= OnboardingSize
+        Pallet->>Pallet: Move keys to RingKeys
+    end
+
+    loop Block Hook - Ring Building
+        Pallet->>Pallet: Build ring root
+        Note over Pallet: Cryptographic commitment computed
+    end
+
+    Person->>Pallet: set_alias_account(account)
+    Note over Pallet: Link alias to account
+
+    Person->>Pallet: Authenticate via AsPerson extension
+    Note over Person: Can use proof, signature, or alias
 ```
-1. DIM reserves PersonalId
-   └─> reserve_new_id() → PersonalId
 
-2. Root recognizes personhood with key
-   └─> force_recognize_personhood([(id, key), ...])
-
-3. Person added to OnboardingQueue
-   └─> Keys stored in paginated queue
-
-4. Hook: Onboard when batch size met
-   └─> Keys moved to RingKeys
-
-5. Hook: Build ring root
-   └─> Cryptographic commitment computed
-
-6. Person sets up alias account
-   └─> set_alias_account(account)
-
-7. Person can now authenticate
-   └─> Via AsPerson extension (proof, signature, or alias)
+```mermaid
+flowchart TD
+    A[DIM reserves PersonalId] --> B[Root calls force_recognize_personhood]
+    B --> C[Keys stored in OnboardingQueue]
+    C --> D{Batch size >= OnboardingSize?}
+    D -->|No| E[Wait for more people]
+    E --> D
+    D -->|Yes| F[Hook: Move keys to RingKeys]
+    F --> G[Hook: Build ring root]
+    G --> H[Person calls set_alias_account]
+    H --> I[Person can authenticate]
+    I --> J[Use AsPerson extension with proof/signature/alias]
 ```
 
 ### Suspension Flow
 
+```mermaid
+sequenceDiagram
+    participant DIM
+    participant Pallet as People Multi Pallet
+
+    Note over Pallet: State: AppendOnly
+
+    DIM->>Pallet: start_people_set_mutation_session()
+    Note over Pallet: State: Mutating(1)
+
+    DIM->>Pallet: suspend_personhood([id1, id2, ...])
+    Note over Pallet: Keys added to PendingSuspensions
+
+    DIM->>Pallet: end_people_set_mutation_session()
+    Note over Pallet: State: KeyMigration
+
+    loop Block Hook - Key Migration
+        Pallet->>Pallet: Enact pending key migrations
+    end
+
+    loop Block Hook - Suspension Cleaning
+        Pallet->>Pallet: Remove keys from rings
+        Pallet->>Pallet: Reset ring roots
+    end
+
+    Note over Pallet: State: AppendOnly
+    Pallet->>Pallet: Rebuild ring roots from scratch
 ```
-1. DIM starts mutation session
-   └─> start_people_set_mutation_session()
-   └─> State: AppendOnly → Mutating(1)
 
-2. DIM suspends people
-   └─> suspend_personhood([id1, id2, ...])
-   └─> Keys added to PendingSuspensions
-
-3. DIM ends mutation session
-   └─> end_people_set_mutation_session()
-   └─> State: Mutating(1) → KeyMigration
-
-4. Hook: Enact key migrations
-   └─> Pending migrations applied
-
-5. Hook: Clean suspensions
-   └─> Keys removed from rings
-   └─> Ring roots reset
-
-6. State returns to AppendOnly
-   └─> Ring roots rebuilt from scratch
+```mermaid
+flowchart TD
+    A[State: AppendOnly] --> B[DIM starts mutation session]
+    B --> C[State: Mutating 1]
+    C --> D[DIM suspends people]
+    D --> E[Keys added to PendingSuspensions]
+    E --> F[DIM ends mutation session]
+    F --> G[State: KeyMigration]
+    G --> H[Hook: Enact pending key migrations]
+    H --> I[Hook: Remove suspended keys from rings]
+    I --> J[Hook: Reset affected ring roots]
+    J --> K[State: AppendOnly]
+    K --> L[Rebuild ring roots from scratch]
 ```
 
 ### Key Migration
 
+```mermaid
+sequenceDiagram
+    participant Person
+    participant Pallet as People Multi Pallet
+
+    Person->>Pallet: migrate_included_key(new_key)
+    Note over Pallet: Added to KeyMigrationQueue
+
+    Note over Pallet: Wait for mutation session...
+
+    loop Next Mutation Session Completes
+        Note over Pallet: State enters KeyMigration
+    end
+
+    loop Block Hook - Enact Migrations
+        Pallet->>Pallet: Replace old key with new key
+        Pallet->>Pallet: Invalidate ring root
+    end
+
+    loop Block Hook - Rebuild
+        Pallet->>Pallet: Rebuild ring root with new key
+    end
+
+    Note over Person: New key is now active in ring
 ```
-1. Person requests migration
-   └─> migrate_included_key(new_key)
-   └─> Added to KeyMigrationQueue
 
-2. Next mutation session completes
-   └─> State enters KeyMigration
-
-3. Hook: Enact migrations
-   └─> Old key replaced with new key
-   └─> Ring root invalidated
-
-4. Hook: Rebuild ring root
-   └─> New root includes new key
+```mermaid
+flowchart TD
+    A[Person requests key migration] --> B[migrate_included_key called]
+    B --> C[Key added to KeyMigrationQueue]
+    C --> D[Wait for mutation session to complete]
+    D --> E[State enters KeyMigration]
+    E --> F[Hook: Replace old key with new key]
+    F --> G[Ring root invalidated]
+    G --> H[Hook: Rebuild ring root]
+    H --> I[New key active in ring]
 ```
 
 ## Privacy Model

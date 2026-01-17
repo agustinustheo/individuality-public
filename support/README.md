@@ -6,6 +6,44 @@ Shared traits, types, and utilities for the Individuality SDK pallets.
 
 The `indiv-support` crate provides the foundational types and traits used across all Individuality SDK pallets. It defines the core abstractions for personhood management, consumer registration, and resource allocation.
 
+### Library Architecture
+
+```mermaid
+flowchart TB
+    subgraph IndivSupport[indiv-support Library]
+        direction TB
+        Traits[traits module]
+        Fungibles[fungibles module]
+        Genesis[genesis module]
+        Types[Core Types]
+    end
+
+    subgraph Pallets[Dependent Pallets]
+        PL[people-lite]
+        PM[people-multi]
+        DD[dummy-dim]
+        OR[origin-restriction]
+        RS[resources]
+    end
+
+    subgraph External[External Dependencies]
+        FS[frame-support]
+        SR[sp-runtime]
+        VR[verifiable crate]
+    end
+
+    Types --> Traits
+    Traits --> PL
+    Traits --> PM
+    Traits --> DD
+    Traits --> RS
+    Fungibles --> RS
+    Genesis --> PM
+    VR --> Genesis
+    FS --> IndivSupport
+    SR --> IndivSupport
+```
+
 ## Modules
 
 ### `traits` - Core Trait Definitions
@@ -90,23 +128,28 @@ pub trait AddOnlyPeopleTrait {
 ```
 
 **PersonalId Lifecycle:**
+
+```mermaid
+stateDiagram-v2
+    [*] --> Free: Initial state
+
+    Free --> Reserved: reserve_new_id()
+    Reserved --> Free: cancel_id_reservation()
+    Reserved --> Recognized: recognize_personhood(id, Some(key))
+
+    Recognized --> Suspended: suspend_personhood()
+    Suspended --> Recognized: recognize_personhood(id, None)
 ```
-┌─────────┐     reserve     ┌──────────┐    recognize    ┌────────────┐
-│  Free   │ ──────────────► │ Reserved │ ──────────────► │ Recognized │
-└─────────┘                 └──────────┘                 └────────────┘
-                                │                              │
-                                │ cancel                       │ suspend
-                                ▼                              ▼
-                            ┌─────────┐                  ┌───────────┐
-                            │  Free   │                  │ Suspended │
-                            └─────────┘                  └───────────┘
-                                                               │
-                                                               │ recognize
-                                                               │ (no key)
-                                                               ▼
-                                                         ┌────────────┐
-                                                         │ Recognized │
-                                                         └────────────┘
+
+```mermaid
+flowchart TD
+    subgraph Lifecycle["PersonalId Lifecycle"]
+        F[Free] -->|"reserve_new_id()"| R[Reserved]
+        R -->|"cancel_id_reservation()"| F2[Free]
+        R -->|"recognize_personhood(id, Some key)"| REC[Recognized]
+        REC -->|"suspend_personhood()"| S[Suspended]
+        S -->|"recognize_personhood(id, None)"| REC2[Recognized]
+    end
 ```
 
 ### `PeopleTrait`
@@ -130,21 +173,43 @@ pub trait PeopleTrait: AddOnlyPeopleTrait {
 ```
 
 **Mutation Session Flow:**
+
+```mermaid
+sequenceDiagram
+    participant DIM as DIM / Governance
+    participant People as People Pallet
+
+    DIM->>People: can_start_people_set_mutation_session()?
+    People-->>DIM: true
+
+    DIM->>People: start_people_set_mutation_session()
+    Note over People: State: Mutating
+
+    loop Suspend Operations
+        DIM->>People: suspend_personhood([id1, id2, ...])
+        People-->>DIM: Ok(())
+    end
+
+    DIM->>People: end_people_set_mutation_session()
+    Note over People: State: KeyMigration → AppendOnly
 ```
-                can_start_mutation_session()
-                          │
-                          ▼
-    ┌─────────────────────────────────────────┐
-    │         start_mutation_session()        │
-    │                                         │
-    │    ┌─────────────────────────────┐      │
-    │    │   suspend_personhood(ids)   │      │
-    │    │   suspend_personhood(ids)   │      │
-    │    │           ...               │      │
-    │    └─────────────────────────────┘      │
-    │                                         │
-    │          end_mutation_session()         │
-    └─────────────────────────────────────────┘
+
+```mermaid
+flowchart TD
+    A[Check can_start_mutation_session] --> B{Can start?}
+    B -->|No| C[Wait or error]
+    B -->|Yes| D[start_people_set_mutation_session]
+    D --> E[State enters Mutating mode]
+
+    subgraph MutationSession["Mutation Session"]
+        E --> F[suspend_personhood ids]
+        F --> G{More suspensions?}
+        G -->|Yes| F
+        G -->|No| H[end_people_set_mutation_session]
+    end
+
+    H --> I[State: KeyMigration]
+    I --> J[State: AppendOnly]
 ```
 
 ### `CountedMembers`
